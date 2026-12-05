@@ -1,0 +1,114 @@
+# Full stack: docker compose up --build
+# Ollama runs on the host (http://host.docker.internal:11434). Pull models first:
+#   ollama pull qwen2.5:7b && ollama pull nomic-embed-text
+name: doc-intelligence
+
+x-api-env: &api-env
+  NODE_ENV: production
+  API_PORT: "4000"
+  API_KEYS: ${API_KEYS:-dev-local-key-change-me}
+  CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:3000}
+  TRUST_PROXY: "1"
+  DATABASE_URL: postgres://docintel:docintel@postgres:5432/docintel
+  DB_AUTO_MIGRATE: "true"
+  MIGRATIONS_DIR: /app/db/migrations
+  QUEUE_MODE: bullmq
+  REDIS_URL: redis://redis:6379
+  RUN_WORKER_IN_API: "false"
+  WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-2}
+  STORAGE_DIR: /data/uploads
+  MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-250}
+  OCR_SERVICE_URL: http://ocr:8001
+  OCR_PAGE_BATCH: ${OCR_PAGE_BATCH:-25}
+  OCR_CONCURRENCY: ${OCR_CONCURRENCY:-4}
+  LLM_PROVIDER: ${LLM_PROVIDER:-ollama}
+  OLLAMA_URL: ${OLLAMA_URL:-http://host.docker.internal:11434}
+  OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen2.5:7b}
+  EMBED_PROVIDER: ${EMBED_PROVIDER:-ollama}
+  OLLAMA_EMBED_MODEL: ${OLLAMA_EMBED_MODEL:-nomic-embed-text}
+  GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+  OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+  DATE_ORDER: ${DATE_ORDER:-DMY}
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: docintel
+      POSTGRES_PASSWORD: docintel
+      POSTGRES_DB: docintel
+    ports: ["5432:5432"]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U docintel -d docintel"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    ports: ["6379:6379"]
+    volumes: [redisdata:/data]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  ocr:
+    build: ./services/ocr
+    environment:
+      STORAGE_DIR: /data/uploads
+      OCR_LANG: ${OCR_LANG:-eng}
+      OCR_DPI: ${OCR_DPI:-300}
+    volumes: [uploads:/data/uploads]
+    ports: ["8001:8001"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://localhost:8001/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  api:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    environment: *api-env
+    command: ["node", "dist/main.js"]
+    ports: ["4000:4000"]
+    volumes: [uploads:/data/uploads]
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      ocr: { condition: service_started }
+
+  worker:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    environment:
+      <<: *api-env
+      DB_AUTO_MIGRATE: "false"
+    command: ["node", "dist/worker.js"]
+    volumes: [uploads:/data/uploads]
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    depends_on:
+      api: { condition: service_started }
+      redis: { condition: service_healthy }
+      ocr: { condition: service_started }
+
+  web:
+    build: ./apps/web
+    environment:
+      API_INTERNAL_URL: http://api:4000
+      WEB_API_KEY: ${API_KEYS:-dev-local-key-change-me}
+    ports: ["3000:3000"]
+    depends_on:
+      api: { condition: service_started }
+
+volumes:
+  pgdata:
+  redisdata:
+  uploads:
